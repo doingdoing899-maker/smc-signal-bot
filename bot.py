@@ -363,6 +363,15 @@ def main():
                             last_sent_sig.add(sig_msg)
                             send_telegram_signal(sig_msg)
                             print(f"[{sym} {tf}] Signal sent to Telegram!")
+
+                    last_close = format_price(sym, float(df["close"].iloc[-1]))
+                    cur_setup = pending_setups.get(key)
+                    status = (
+                        f"Waiting for retest ({cur_setup['direction']} {cur_setup['zone_type']})"
+                        if cur_setup
+                        else "No breakout"
+                    )
+                    print(f"[{sym} {tf}] close={last_close} | status={status}")
                 except Exception as e:
                     print(f"[{sym} {tf}] Loop error: {e}")
 
