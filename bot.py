@@ -71,7 +71,7 @@ def send_telegram_signal(message: str) -> bool:
         return False
 
 
-def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100) -> pd.DataFrame:
+def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100):
     sym = symbol.upper()
 
     if sym == "XAUUSD" and TWELVEDATA_API_KEY:
@@ -100,16 +100,16 @@ def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100) -> pd.Data
         df = pd.DataFrame(reversed(values))
         for col in ["open", "high", "low", "close"]:
             df[col] = df[col].astype(float)
-        return df[["open", "high", "low", "close"]].reset_index(drop=True)
+        return df[["open", "high", "low", "close"]].reset_index(drop=True), "TwelveData:XAU/USD"
 
     binance_symbol = BINANCE_GOLD_PAIR if sym == "XAUUSD" else sym
     endpoints = [
-        "https://data-api.binance.vision/api/v3/klines",
-        "https://api.binance.us/api/v3/klines",
-        "https://api.binance.com/api/v3/klines",
+        ("data-api.binance.vision", "https://data-api.binance.vision/api/v3/klines"),
+        ("api.binance.us", "https://api.binance.us/api/v3/klines"),
+        ("api.binance.com", "https://api.binance.com/api/v3/klines"),
     ]
     last_err = None
-    for base_url in endpoints:
+    for host_label, base_url in endpoints:
         try:
             resp = HTTP.get(
                 base_url,
@@ -130,7 +130,7 @@ def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100) -> pd.Data
             )
             for col in ["open", "high", "low", "close"]:
                 df[col] = df[col].astype(float)
-            return df[["open", "high", "low", "close"]].reset_index(drop=True)
+            return df[["open", "high", "low", "close"]].reset_index(drop=True), f"{host_label}:{binance_symbol}"
         except Exception as e:
             last_err = e
     raise last_err
@@ -191,7 +191,6 @@ def build_retest_zone(df: pd.DataFrame, break_idx: int, direction: str, bos_leve
     if fvg:
         return fvg[0], fvg[1], "Fair Value Gap (FVG)"
 
-    # Fallback zone around BOS level so active breakouts still get tracked
     c_low = float(df["low"].iloc[break_idx])
     c_high = float(df["high"].iloc[break_idx])
     span = max(abs(c_high - c_low) * 0.35, abs(bos_level) * 0.0005, 1e-6)
@@ -385,7 +384,7 @@ def main():
         for sym in SYMBOLS:
             for tf in TIMEFRAMES:
                 try:
-                    df = fetch_klines(symbol=sym, interval=tf, limit=100)
+                    df, source_tag = fetch_klines(symbol=sym, interval=tf, limit=100)
                     key = (sym, tf)
                     setup = pending_setups.get(key)
 
@@ -412,7 +411,7 @@ def main():
                         if cur_setup
                         else "No breakout"
                     )
-                    print(f"[{sym} {tf}] close={last_close} | status={status}", flush=True)
+                    print(f"[{sym} {tf}] ({source_tag}) close={last_close} | status={status}", flush=True)
                 except Exception as e:
                     print(f"[{sym} {tf}] Loop error: {e}", flush=True)
 
