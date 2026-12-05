@@ -7,6 +7,7 @@ from urllib3.util.retry import Retry
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+SEND_TEST_ON_START = os.environ.get("SEND_TEST_ON_START", "false").strip().lower() == "true"
 
 SYMBOLS = [
     s.strip().upper()
@@ -36,7 +37,7 @@ def build_http_session() -> requests.Session:
     adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=retry)
     session.mount("https://", adapter)
     session.mount("http://", adapter)
-    session.headers.update({"User-Agent": "SMC-Signal-Bot/1.0"})
+    session.headers.update({"User-Agent": "SMC-Signal-Bot/1.0", "Connection": "keep-alive"})
     return session
 
 
@@ -47,10 +48,10 @@ def format_price(symbol: str, val: float) -> float:
     return round(val, 2) if "BTC" in symbol or "XAU" in symbol else round(val, 4)
 
 
-def send_telegram_signal(message: str):
+def send_telegram_signal(message: str) -> bool:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
-        return
+        print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID", flush=True)
+        return False
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
@@ -60,8 +61,10 @@ def send_telegram_signal(message: str):
     try:
         resp = HTTP.post(url, json=payload, timeout=8)
         resp.raise_for_status()
+        return True
     except Exception as e:
-        print(f"Telegram send error: {e}")
+        print(f"Telegram send error: {e}", flush=True)
+        return False
 
 
 def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100) -> pd.DataFrame:
@@ -340,7 +343,17 @@ def main():
     start_ts = time.time()
     pending_setups = {(sym, tf): None for sym in SYMBOLS for tf in TIMEFRAMES}
     last_sent_sig = set()
-    print(f"Starting Smooth SMC Signal Bot for {SYMBOLS} on {TIMEFRAMES} (poll={POLL_INTERVAL_SECONDS}s)...")
+    print(f"Starting Smooth SMC Signal Bot for {SYMBOLS} on {TIMEFRAMES} (poll={POLL_INTERVAL_SECONDS}s)...", flush=True)
+
+    if SEND_TEST_ON_START:
+        test_msg = (
+            f"🧪 <b>TEST SIGNAL: SMC BOT ONLINE</b>\n"
+            f"━━━━━━━━━━━━━━━\n"
+            f"📊 <b>Pairs:</b> {', '.join(SYMBOLS)}\n"
+            f"⏱ <b>Timeframes:</b> {', '.join(TIMEFRAMES)}"
+        )
+        if send_telegram_signal(test_msg):
+            print("[TEST] Startup test signal sent to Telegram!", flush=True)
 
     while (time.time() - start_ts) < MAX_RUNTIME_SECONDS:
         loop_start = time.time()
@@ -355,14 +368,14 @@ def main():
                         new_setup = create_pending_setup(df)
                         if new_setup:
                             pending_setups[key] = new_setup
-                            print(f"[{sym} {tf}] New pending setup: {new_setup['direction']} ({new_setup['zone_type']})")
+                            print(f"[{sym} {tf}] New pending setup: {new_setup['direction']} ({new_setup['zone_type']})", flush=True)
                     else:
                         sig_msg, updated_setup = check_retest_and_signal(sym, tf, df, setup)
                         pending_setups[key] = updated_setup
                         if sig_msg and sig_msg not in last_sent_sig:
                             last_sent_sig.add(sig_msg)
-                            send_telegram_signal(sig_msg)
-                            print(f"[{sym} {tf}] Signal sent to Telegram!")
+                            if send_telegram_signal(sig_msg):
+                                print(f"[{sym} {tf}] Signal sent to Telegram!", flush=True)
 
                     last_close = format_price(sym, float(df["close"].iloc[-1]))
                     cur_setup = pending_setups.get(key)
@@ -371,9 +384,9 @@ def main():
                         if cur_setup
                         else "No breakout"
                     )
-                    print(f"[{sym} {tf}] close={last_close} | status={status}")
+                    print(f"[{sym} {tf}] close={last_close} | status={status}", flush=True)
                 except Exception as e:
-                    print(f"[{sym} {tf}] Loop error: {e}")
+                    print(f"[{sym} {tf}] Loop error: {e}", flush=True)
 
         elapsed = time.time() - loop_start
         sleep_for = max(5.0, POLL_INTERVAL_SECONDS - elapsed)
@@ -381,7 +394,7 @@ def main():
             break
         time.sleep(sleep_for)
 
-    print("Reached MAX_RUNTIME_SECONDS cleanly. Exiting for next scheduled run.")
+    print("Reached MAX_RUNTIME_SECONDS cleanly. Exiting for next scheduled run.", flush=True)
 
 
 if __name__ == "__main__":
