@@ -1,14 +1,15 @@
-name: SMC Breakout & Retest Signal Bot
+name: SMC Breakout & Retest Signal Bot (Gold XAUUSD)
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 */2 * * *"
+    # រត់រៀងរាល់ 6 ម៉ោងម្តង (UTC) ដើម្បីសន្សំ Minutes
+    - cron: "0 */6 * * *"
 
 jobs:
   run-signal-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -23,11 +24,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run Signal Bot
+      - name: Run Gold Signal Bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          SYMBOLS: "BTCUSDT,ETHUSDT"
-          TIMEFRAME: "15m"
-          MAX_RUNTIME_SECONDS: "6600"
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          TIMEFRAME: "1h"
+          MAX_RUNTIME_SECONDS: "900"
         run: python bot.py
