@@ -5,9 +5,16 @@ import pandas as pd
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-SYMBOLS = [s.strip().upper() for s in os.environ.get("SYMBOLS", "BTCUSDT,ETHUSDT").split(",") if s.strip()]
-TIMEFRAME = os.environ.get("TIMEFRAME", "15m")
-MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "6600"))
+SYMBOL_LABEL = "XAUUSD"
+BINANCE_GOLD_PAIR = os.environ.get("BINANCE_GOLD_PAIR", "PAXGUSDT")
+TWELVEDATA_API_KEY = os.environ.get("TWELVEDATA_API_KEY", "").strip()
+TIMEFRAMES = [
+    tf.strip()
+    for tf in os.environ.get("TIMEFRAMES", "5m,15m,30m").split(",")
+    if tf.strip()
+]
+MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "900"))
+POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "120"))
 
 
 def send_telegram_signal(message: str):
@@ -27,9 +34,37 @@ def send_telegram_signal(message: str):
         print(f"Telegram send error: {e}")
 
 
-def fetch_klines(symbol: str, interval: str = "15m", limit: int = 100) -> pd.DataFrame:
+def fetch_gold_klines(interval: str = "15m", limit: int = 100) -> pd.DataFrame:
+    if TWELVEDATA_API_KEY:
+        td_interval_map = {
+            "1m": "1min",
+            "5m": "5min",
+            "15m": "15min",
+            "30m": "30min",
+            "1h": "1h",
+            "4h": "4h",
+        }
+        td_interval = td_interval_map.get(interval.lower(), "15min")
+        url = "https://api.twelvedata.com/time_series"
+        params = {
+            "symbol": "XAU/USD",
+            "interval": td_interval,
+            "outputsize": limit,
+            "apikey": TWELVEDATA_API_KEY,
+        }
+        resp = requests.get(url, params=params, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        values = data.get("values", [])
+        if not values:
+            raise ValueError(f"TwelveData empty response: {data}")
+        df = pd.DataFrame(reversed(values))
+        for col in ["open", "high", "low", "close"]:
+            df[col] = df[col].astype(float)
+        return df[["open", "high", "low", "close"]].reset_index(drop=True)
+
     url = "https://api.binance.com/api/v3/klines"
-    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    params = {"symbol": BINANCE_GOLD_PAIR, "interval": interval, "limit": limit}
     resp = requests.get(url, params=params, timeout=15)
     resp.raise_for_status()
     rows = resp.json()
@@ -42,9 +77,9 @@ def fetch_klines(symbol: str, interval: str = "15m", limit: int = 100) -> pd.Dat
             "taker_buy_base", "taker_buy_quote", "ignore",
         ],
     )
-    for col in ["open", "high", "low", "close", "volume"]:
+    for col in ["open", "high", "low", "close"]:
         df[col] = df[col].astype(float)
-    return df[["open", "high", "low", "close", "volume"]]
+    return df[["open", "high", "low", "close"]].reset_index(drop=True)
 
 
 def find_swing_levels(df: pd.DataFrame, lookback: int = 3):
@@ -153,7 +188,6 @@ def create_pending_setup(df: pd.DataFrame):
 
 
 def check_retest_and_signal(
-    symbol: str,
     timeframe: str,
     df: pd.DataFrame,
     setup: dict,
@@ -171,7 +205,7 @@ def check_retest_and_signal(
     if setup["bars_waited"] > max_wait_bars:
         if notify_cancel:
             send_telegram_signal(
-                f"⚪️ <b>SETUP EXPIRED (CANCELLED): {direction} {symbol}</b> ({timeframe})\n"
+                f"⚪️ <b>GOLD SETUP EXPIRED (CANCELLED): {direction} {SYMBOL_LABEL}</b> ({timeframe})\n"
                 f"━━━━━━━━━━━━━━━\n"
                 f"🎯 <b>Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
                 f"⏱ <b>Reason:</b> No retest within {max_wait_bars} candles."
@@ -187,9 +221,9 @@ def check_retest_and_signal(
         if close_val < z_low:
             if notify_cancel:
                 send_telegram_signal(
-                    f"⚠️ <b>SETUP INVALIDATED: BUY {symbol}</b> ({timeframe})\n"
+                    f"⚠️ <b>GOLD SETUP INVALIDATED: BUY {SYMBOL_LABEL}</b> ({timeframe})\n"
                     f"━━━━━━━━━━━━━━━\n"
-                    f"🧱 <b>BOS Level:</b> {setup['bos_level']}\n"
+                    f"🧱 <b>BOS Level:</b> {round(setup['bos_level'], 2)}\n"
                     f"🎯 <b>Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
                     f"📉 <b>Close Price:</b> {round(close_val, 2)} (broke below {round(z_low, 2)})\n"
                     f"🗑 <b>Status:</b> Cancelled automatically."
@@ -205,9 +239,9 @@ def check_retest_and_signal(
                 tp2 = round(entry + (3.0 * risk), 2)
                 setup["triggered"] = True
                 msg = (
-                    f"🟢 <b>RETEST CONFIRMED: BUY {symbol}</b> ({timeframe})\n"
+                    f"🟡 <b>GOLD RETEST CONFIRMED: BUY {SYMBOL_LABEL}</b> ({timeframe})\n"
                     f"━━━━━━━━━━━━━━━\n"
-                    f"🧱 <b>BOS Level:</b> {setup['bos_level']}\n"
+                    f"🧱 <b>BOS Level:</b> {round(setup['bos_level'], 2)}\n"
                     f"🎯 <b>Retest Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
                     f"📍 <b>Entry:</b> {entry}\n"
                     f"🛑 <b>SL:</b> {sl}\n"
@@ -221,9 +255,9 @@ def check_retest_and_signal(
         if close_val > z_high:
             if notify_cancel:
                 send_telegram_signal(
-                    f"⚠️ <b>SETUP INVALIDATED: SELL {symbol}</b> ({timeframe})\n"
+                    f"⚠️ <b>GOLD SETUP INVALIDATED: SELL {SYMBOL_LABEL}</b> ({timeframe})\n"
                     f"━━━━━━━━━━━━━━━\n"
-                    f"🧱 <b>BOS Level:</b> {setup['bos_level']}\n"
+                    f"🧱 <b>BOS Level:</b> {round(setup['bos_level'], 2)}\n"
                     f"🎯 <b>Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
                     f"📈 <b>Close Price:</b> {round(close_val, 2)} (broke above {round(z_high, 2)})\n"
                     f"🗑 <b>Status:</b> Cancelled automatically."
@@ -239,9 +273,9 @@ def check_retest_and_signal(
                 tp2 = round(entry - (3.0 * risk), 2)
                 setup["triggered"] = True
                 msg = (
-                    f"🔴 <b>RETEST CONFIRMED: SELL {symbol}</b> ({timeframe})\n"
+                    f"🔴 <b>GOLD RETEST CONFIRMED: SELL {SYMBOL_LABEL}</b> ({timeframe})\n"
                     f"━━━━━━━━━━━━━━━\n"
-                    f"🧱 <b>BOS Level:</b> {setup['bos_level']}\n"
+                    f"🧱 <b>BOS Level:</b> {round(setup['bos_level'], 2)}\n"
                     f"🎯 <b>Retest Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
                     f"📍 <b>Entry:</b> {entry}\n"
                     f"🛑 <b>SL:</b> {sl}\n"
@@ -256,30 +290,30 @@ def check_retest_and_signal(
 
 def main():
     start_ts = time.time()
-    pending_setups = {sym: None for sym in SYMBOLS}
-    print(f"Starting SMC Signal Bot for {SYMBOLS} ({TIMEFRAME})...")
+    pending_setups = {tf: None for tf in TIMEFRAMES}
+    print(f"Starting Gold-only ({SYMBOL_LABEL}) SMC Signal Bot on {TIMEFRAMES}...")
 
     while (time.time() - start_ts) < MAX_RUNTIME_SECONDS:
-        for sym in SYMBOLS:
+        for tf in TIMEFRAMES:
             try:
-                df = fetch_klines(sym, interval=TIMEFRAME, limit=100)
-                setup = pending_setups.get(sym)
+                df = fetch_gold_klines(interval=tf, limit=100)
+                setup = pending_setups.get(tf)
 
                 if setup is None:
                     new_setup = create_pending_setup(df)
                     if new_setup:
-                        pending_setups[sym] = new_setup
-                        print(f"[{sym}] New pending setup: {new_setup['direction']} ({new_setup['zone_type']})")
+                        pending_setups[tf] = new_setup
+                        print(f"[{SYMBOL_LABEL} {tf}] New pending setup: {new_setup['direction']} ({new_setup['zone_type']})")
                 else:
-                    sig_msg, updated_setup = check_retest_and_signal(sym, TIMEFRAME, df, setup)
-                    pending_setups[sym] = updated_setup
+                    sig_msg, updated_setup = check_retest_and_signal(tf, df, setup)
+                    pending_setups[tf] = updated_setup
                     if sig_msg:
                         send_telegram_signal(sig_msg)
-                        print(f"[{sym}] Signal sent to Telegram!")
+                        print(f"[{SYMBOL_LABEL} {tf}] Gold signal sent to Telegram!")
             except Exception as e:
-                print(f"[{sym}] Loop error: {e}")
+                print(f"[{SYMBOL_LABEL} {tf}] Loop error: {e}")
 
-        time.sleep(60)
+        time.sleep(POLL_INTERVAL_SECONDS)
 
     print("Reached MAX_RUNTIME_SECONDS cleanly. Exiting for next scheduled run.")
 
