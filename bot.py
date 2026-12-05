@@ -6,7 +6,6 @@ import pandas as pd
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
-# អាចប្តូរ SYMBOLS តាម env បាន ឧទាហរណ៍: "XAUUSD,BTCUSDT"
 SYMBOLS = [
     s.strip().upper()
     for s in os.environ.get("SYMBOLS", "XAUUSD,BTCUSDT").split(",")
@@ -17,11 +16,11 @@ TWELVEDATA_API_KEY = os.environ.get("TWELVEDATA_API_KEY", "").strip()
 
 TIMEFRAMES = [
     tf.strip()
-    for tf in os.environ.get("TIMEFRAMES", "5m,15m,30m").split(",")
+    for tf in os.environ.get("TIMEFRAMES", "5m").split(",")
     if tf.strip()
 ]
 MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "900"))
-POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "120"))
+POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "30"))
 
 
 def format_price(symbol: str, val: float) -> float:
@@ -45,7 +44,7 @@ def send_telegram_signal(message: str):
         print(f"Telegram send error: {e}")
 
 
-def fetch_klines(symbol: str, interval: str = "15m", limit: int = 100) -> pd.DataFrame:
+def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100) -> pd.DataFrame:
     sym = symbol.upper()
 
     if sym == "XAUUSD" and TWELVEDATA_API_KEY:
@@ -57,7 +56,7 @@ def fetch_klines(symbol: str, interval: str = "15m", limit: int = 100) -> pd.Dat
             "1h": "1h",
             "4h": "4h",
         }
-        td_interval = td_interval_map.get(interval.lower(), "15min")
+        td_interval = td_interval_map.get(interval.lower(), "5min")
         url = "https://api.twelvedata.com/time_series"
         params = {
             "symbol": "XAU/USD",
@@ -77,23 +76,35 @@ def fetch_klines(symbol: str, interval: str = "15m", limit: int = 100) -> pd.Dat
         return df[["open", "high", "low", "close"]].reset_index(drop=True)
 
     binance_symbol = BINANCE_GOLD_PAIR if sym == "XAUUSD" else sym
-    url = "https://api.binance.com/api/v3/klines"
-    params = {"symbol": binance_symbol, "interval": interval, "limit": limit}
-    resp = requests.get(url, params=params, timeout=15)
-    resp.raise_for_status()
-    rows = resp.json()
-
-    df = pd.DataFrame(
-        rows,
-        columns=[
-            "open_time", "open", "high", "low", "close", "volume",
-            "close_time", "quote_asset_volume", "num_trades",
-            "taker_buy_base", "taker_buy_quote", "ignore",
-        ],
-    )
-    for col in ["open", "high", "low", "close"]:
-        df[col] = df[col].astype(float)
-    return df[["open", "high", "low", "close"]].reset_index(drop=True)
+    endpoints = [
+        "https://data-api.binance.vision/api/v3/klines",
+        "https://api.binance.us/api/v3/klines",
+        "https://api.binance.com/api/v3/klines",
+    ]
+    last_err = None
+    for base_url in endpoints:
+        try:
+            resp = requests.get(
+                base_url,
+                params={"symbol": binance_symbol, "interval": interval, "limit": limit},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            rows = resp.json()
+            df = pd.DataFrame(
+                rows,
+                columns=[
+                    "open_time", "open", "high", "low", "close", "volume",
+                    "close_time", "quote_asset_volume", "num_trades",
+                    "taker_buy_base", "taker_buy_quote", "ignore",
+                ],
+            )
+            for col in ["open", "high", "low", "close"]:
+                df[col] = df[col].astype(float)
+            return df[["open", "high", "low", "close"]].reset_index(drop=True)
+        except Exception as e:
+            last_err = e
+    raise last_err
 
 
 def find_swing_levels(df: pd.DataFrame, lookback: int = 3):
