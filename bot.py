@@ -25,9 +25,10 @@ TIMEFRAMES = [
 MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "900"))
 POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "30"))
 
-SWING_LOOKBACK = int(os.environ.get("SWING_LOOKBACK", "2"))
-MAX_WAIT_BARS = int(os.environ.get("MAX_WAIT_BARS", "30"))
-ALLOW_WICK_RETEST = os.environ.get("ALLOW_WICK_RETEST", "true").strip().lower() == "true"
+SWING_LOOKBACK = int(os.environ.get("SWING_LOOKBACK", "3"))
+MAX_WAIT_BARS = int(os.environ.get("MAX_WAIT_BARS", "25"))
+ALLOW_WICK_RETEST = os.environ.get("ALLOW_WICK_RETEST", "false").strip().lower() == "true"
+SIGNAL_COOLDOWN_SECONDS = int(os.environ.get("SIGNAL_COOLDOWN_SECONDS", "300"))
 
 
 def build_http_session() -> requests.Session:
@@ -136,7 +137,7 @@ def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100):
     raise last_err
 
 
-def find_swing_levels(df: pd.DataFrame, lookback: int = 2):
+def find_swing_levels(df: pd.DataFrame, lookback: int = 3):
     swing_highs = []
     swing_lows = []
 
@@ -200,7 +201,7 @@ def build_retest_zone(df: pd.DataFrame, break_idx: int, direction: str, bos_leve
 
 
 def create_pending_setup(df: pd.DataFrame):
-    if len(df) < 15:
+    if len(df) < 18:
         return None
 
     df = df.copy().reset_index(drop=True)
@@ -362,10 +363,10 @@ def check_retest_and_signal(
 def main():
     start_ts = time.time()
     pending_setups = {(sym, tf): None for sym in SYMBOLS for tf in TIMEFRAMES}
-    last_sent_sig = set()
+    last_signal_ts = {}
     print(
-        f"Starting High-Frequency SMC Bot for {SYMBOLS} on {TIMEFRAMES} "
-        f"(poll={POLL_INTERVAL_SECONDS}s, lookback={SWING_LOOKBACK})...",
+        f"Starting SMC Signal Bot for {SYMBOLS} on {TIMEFRAMES} "
+        f"(poll={POLL_INTERVAL_SECONDS}s, lookback={SWING_LOOKBACK}, cooldown={SIGNAL_COOLDOWN_SECONDS}s)...",
         flush=True,
     )
 
@@ -399,10 +400,17 @@ def main():
                     else:
                         sig_msg, updated_setup = check_retest_and_signal(sym, tf, df, setup)
                         pending_setups[key] = updated_setup
-                        if sig_msg and sig_msg not in last_sent_sig:
-                            last_sent_sig.add(sig_msg)
-                            if send_telegram_signal(sig_msg):
-                                print(f"[{sym} {tf}] Signal sent to Telegram!", flush=True)
+                        if sig_msg:
+                            cd_key = (sym, tf, setup["direction"])
+                            now_ts = time.time()
+                            prev_ts = last_signal_ts.get(cd_key, 0.0)
+                            if (now_ts - prev_ts) >= SIGNAL_COOLDOWN_SECONDS:
+                                if send_telegram_signal(sig_msg):
+                                    last_signal_ts[cd_key] = now_ts
+                                    print(f"[{sym} {tf}] Signal sent to Telegram!", flush=True)
+                            else:
+                                remain = int(SIGNAL_COOLDOWN_SECONDS - (now_ts - prev_ts))
+                                print(f"[{sym} {tf}] Signal skipped by cooldown ({remain}s left).", flush=True)
 
                     last_close = format_price(sym, float(df["close"].iloc[-1]))
                     cur_setup = pending_setups.get(key)
