@@ -25,9 +25,16 @@ jobs:
 
       - name: Run Gold Signal Bot
         env:
+          PYTHONUNBUFFERED: "1"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          SEND_TEST_ON_START: "false"
+          SYMBOLS: "XAUUSD,BTCUSDT"
           TIMEFRAMES: "5m,15m,30m"
           MAX_RUNTIME_SECONDS: "900"
+          POLL_INTERVAL_SECONDS: "30"
+          SWING_LOOKBACK: "2"
+          MAX_WAIT_BARS: "30"
+          ALLOW_WICK_RETEST: "true"
         run: python bot.py
