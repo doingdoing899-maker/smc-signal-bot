@@ -2,16 +2,18 @@ import os
 import time
 import requests
 import pandas as pd
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 SYMBOLS = [
     s.strip().upper()
     for s in os.environ.get("SYMBOLS", "XAUUSD,BTCUSDT").split(",")
     if s.strip()
 ]
-BINANCE_GOLD_PAIR = os.environ.get("BINANCE_GOLD_PAIR", "PAXGUSDT")
+BINANCE_GOLD_PAIR = os.environ.get("BINANCE_GOLD_PAIR", "PAXGUSDT").strip().upper()
 TWELVEDATA_API_KEY = os.environ.get("TWELVEDATA_API_KEY", "").strip()
 
 TIMEFRAMES = [
@@ -21,6 +23,24 @@ TIMEFRAMES = [
 ]
 MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "900"))
 POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "30"))
+
+
+def build_http_session() -> requests.Session:
+    session = requests.Session()
+    retry = Retry(
+        total=2,
+        backoff_factor=0.4,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET", "POST"],
+    )
+    adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update({"User-Agent": "SMC-Signal-Bot/1.0"})
+    return session
+
+
+HTTP = build_http_session()
 
 
 def format_price(symbol: str, val: float) -> float:
@@ -38,7 +58,7 @@ def send_telegram_signal(message: str):
         "parse_mode": "HTML",
     }
     try:
-        resp = requests.post(url, json=payload, timeout=10)
+        resp = HTTP.post(url, json=payload, timeout=8)
         resp.raise_for_status()
     except Exception as e:
         print(f"Telegram send error: {e}")
@@ -64,7 +84,7 @@ def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100) -> pd.Data
             "outputsize": limit,
             "apikey": TWELVEDATA_API_KEY,
         }
-        resp = requests.get(url, params=params, timeout=15)
+        resp = HTTP.get(url, params=params, timeout=10)
         resp.raise_for_status()
         data = resp.json()
         values = data.get("values", [])
@@ -84,13 +104,15 @@ def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100) -> pd.Data
     last_err = None
     for base_url in endpoints:
         try:
-            resp = requests.get(
+            resp = HTTP.get(
                 base_url,
                 params={"symbol": binance_symbol, "interval": interval, "limit": limit},
-                timeout=15,
+                timeout=10,
             )
             resp.raise_for_status()
             rows = resp.json()
+            if not isinstance(rows, list) or len(rows) < 25:
+                raise ValueError(f"Unexpected klines payload from {base_url}")
             df = pd.DataFrame(
                 rows,
                 columns=[
@@ -316,12 +338,12 @@ def check_retest_and_signal(
 
 def main():
     start_ts = time.time()
-    pending_setups = {
-        (sym, tf): None for sym in SYMBOLS for tf in TIMEFRAMES
-    }
-    print(f"Starting SMC Signal Bot for {SYMBOLS} on {TIMEFRAMES}...")
+    pending_setups = {(sym, tf): None for sym in SYMBOLS for tf in TIMEFRAMES}
+    last_sent_sig = set()
+    print(f"Starting Smooth SMC Signal Bot for {SYMBOLS} on {TIMEFRAMES} (poll={POLL_INTERVAL_SECONDS}s)...")
 
     while (time.time() - start_ts) < MAX_RUNTIME_SECONDS:
+        loop_start = time.time()
         for sym in SYMBOLS:
             for tf in TIMEFRAMES:
                 try:
@@ -337,13 +359,18 @@ def main():
                     else:
                         sig_msg, updated_setup = check_retest_and_signal(sym, tf, df, setup)
                         pending_setups[key] = updated_setup
-                        if sig_msg:
+                        if sig_msg and sig_msg not in last_sent_sig:
+                            last_sent_sig.add(sig_msg)
                             send_telegram_signal(sig_msg)
                             print(f"[{sym} {tf}] Signal sent to Telegram!")
                 except Exception as e:
                     print(f"[{sym} {tf}] Loop error: {e}")
 
-        time.sleep(POLL_INTERVAL_SECONDS)
+        elapsed = time.time() - loop_start
+        sleep_for = max(5.0, POLL_INTERVAL_SECONDS - elapsed)
+        if (time.time() - start_ts) + sleep_for >= MAX_RUNTIME_SECONDS:
+            break
+        time.sleep(sleep_for)
 
     print("Reached MAX_RUNTIME_SECONDS cleanly. Exiting for next scheduled run.")
 
