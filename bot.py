@@ -1,0 +1,288 @@
+import os
+import time
+import requests
+import pandas as pd
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+SYMBOLS = [s.strip().upper() for s in os.environ.get("SYMBOLS", "BTCUSDT,ETHUSDT").split(",") if s.strip()]
+TIMEFRAME = os.environ.get("TIMEFRAME", "15m")
+MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "6600"))
+
+
+def send_telegram_signal(message: str):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message,
+        "parse_mode": "HTML",
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=10)
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"Telegram send error: {e}")
+
+
+def fetch_klines(symbol: str, interval: str = "15m", limit: int = 100) -> pd.DataFrame:
+    url = "https://api.binance.com/api/v3/klines"
+    params = {"symbol": symbol, "interval": interval, "limit": limit}
+    resp = requests.get(url, params=params, timeout=15)
+    resp.raise_for_status()
+    rows = resp.json()
+
+    df = pd.DataFrame(
+        rows,
+        columns=[
+            "open_time", "open", "high", "low", "close", "volume",
+            "close_time", "quote_asset_volume", "num_trades",
+            "taker_buy_base", "taker_buy_quote", "ignore",
+        ],
+    )
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+    return df[["open", "high", "low", "close", "volume"]]
+
+
+def find_swing_levels(df: pd.DataFrame, lookback: int = 3):
+    swing_highs = []
+    swing_lows = []
+
+    for i in range(lookback, len(df) - lookback):
+        high_val = float(df["high"].iloc[i])
+        low_val = float(df["low"].iloc[i])
+
+        if high_val == float(df["high"].iloc[i - lookback : i + lookback + 1].max()):
+            swing_highs.append((i, high_val))
+        if low_val == float(df["low"].iloc[i - lookback : i + lookback + 1].min()):
+            swing_lows.append((i, low_val))
+
+    return swing_highs, swing_lows
+
+
+def find_fvg_zone(df: pd.DataFrame, idx: int, direction: str):
+    if idx < 2 or idx >= len(df):
+        return None
+    c1_high = float(df["high"].iloc[idx - 2])
+    c1_low = float(df["low"].iloc[idx - 2])
+    c3_low = float(df["low"].iloc[idx])
+    c3_high = float(df["high"].iloc[idx])
+
+    if direction == "BUY" and c1_high < c3_low:
+        return (c1_high, c3_low)
+    if direction == "SELL" and c1_low > c3_high:
+        return (c3_high, c1_low)
+    return None
+
+
+def find_order_block_zone(df: pd.DataFrame, break_idx: int, direction: str):
+    start_scan = max(0, break_idx - 8)
+    if direction == "BUY":
+        for j in range(break_idx - 1, start_scan - 1, -1):
+            if float(df["close"].iloc[j]) < float(df["open"].iloc[j]):
+                return (float(df["low"].iloc[j]), float(df["high"].iloc[j]))
+    else:
+        for j in range(break_idx - 1, start_scan - 1, -1):
+            if float(df["close"].iloc[j]) > float(df["open"].iloc[j]):
+                return (float(df["low"].iloc[j]), float(df["high"].iloc[j]))
+    return None
+
+
+def build_retest_zone(df: pd.DataFrame, break_idx: int, direction: str):
+    ob = find_order_block_zone(df, break_idx, direction)
+    fvg = find_fvg_zone(df, break_idx, direction) or find_fvg_zone(df, break_idx - 1, direction)
+
+    if ob and fvg:
+        return min(ob[0], fvg[0]), max(ob[1], fvg[1]), "OB + FVG"
+    if ob:
+        return ob[0], ob[1], "Order Block (OB)"
+    if fvg:
+        return fvg[0], fvg[1], "Fair Value Gap (FVG)"
+    return None
+
+
+def create_pending_setup(df: pd.DataFrame):
+    if len(df) < 25:
+        return None
+
+    df = df.copy().reset_index(drop=True)
+    swing_highs, swing_lows = find_swing_levels(df, lookback=3)
+    if not swing_highs or not swing_lows:
+        return None
+
+    last_idx = len(df) - 1
+    prev_idx = len(df) - 2
+    last_close = float(df["close"].iloc[last_idx])
+    prev_close = float(df["close"].iloc[prev_idx])
+
+    nearest_resistance = swing_highs[-1][1]
+    nearest_support = swing_lows[-1][1]
+
+    if prev_close <= nearest_resistance and last_close > nearest_resistance:
+        zone_info = build_retest_zone(df, last_idx, "BUY")
+        if zone_info:
+            z_low, z_high, zone_type = zone_info
+            return {
+                "direction": "BUY",
+                "bos_level": nearest_resistance,
+                "zone_low": z_low,
+                "zone_high": z_high,
+                "zone_type": zone_type,
+                "bars_waited": 0,
+                "triggered": False,
+            }
+
+    if prev_close >= nearest_support and last_close < nearest_support:
+        zone_info = build_retest_zone(df, last_idx, "SELL")
+        if zone_info:
+            z_low, z_high, zone_type = zone_info
+            return {
+                "direction": "SELL",
+                "bos_level": nearest_support,
+                "zone_low": z_low,
+                "zone_high": z_high,
+                "zone_type": zone_type,
+                "bars_waited": 0,
+                "triggered": False,
+            }
+
+    return None
+
+
+def check_retest_and_signal(
+    symbol: str,
+    timeframe: str,
+    df: pd.DataFrame,
+    setup: dict,
+    max_wait_bars: int = 20,
+    notify_cancel: bool = True,
+):
+    if not setup or setup.get("triggered"):
+        return None, setup
+
+    setup["bars_waited"] += 1
+    z_low = setup["zone_low"]
+    z_high = setup["zone_high"]
+    direction = setup["direction"]
+
+    if setup["bars_waited"] > max_wait_bars:
+        if notify_cancel:
+            send_telegram_signal(
+                f"⚪️ <b>SETUP EXPIRED (CANCELLED): {direction} {symbol}</b> ({timeframe})\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"🎯 <b>Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
+                f"⏱ <b>Reason:</b> No retest within {max_wait_bars} candles."
+            )
+        return None, None
+
+    last_candle = df.iloc[-1]
+    low_val = float(last_candle["low"])
+    high_val = float(last_candle["high"])
+    close_val = float(last_candle["close"])
+
+    if direction == "BUY":
+        if close_val < z_low:
+            if notify_cancel:
+                send_telegram_signal(
+                    f"⚠️ <b>SETUP INVALIDATED: BUY {symbol}</b> ({timeframe})\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"🧱 <b>BOS Level:</b> {setup['bos_level']}\n"
+                    f"🎯 <b>Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
+                    f"📉 <b>Close Price:</b> {round(close_val, 2)} (broke below {round(z_low, 2)})\n"
+                    f"🗑 <b>Status:</b> Cancelled automatically."
+                )
+            return None, None
+
+        if (low_val <= z_high) and (close_val >= z_low):
+            entry = round(close_val, 2)
+            sl = round(z_low, 2)
+            risk = entry - sl
+            if risk > 0:
+                tp1 = round(entry + (1.5 * risk), 2)
+                tp2 = round(entry + (3.0 * risk), 2)
+                setup["triggered"] = True
+                msg = (
+                    f"🟢 <b>RETEST CONFIRMED: BUY {symbol}</b> ({timeframe})\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"🧱 <b>BOS Level:</b> {setup['bos_level']}\n"
+                    f"🎯 <b>Retest Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
+                    f"📍 <b>Entry:</b> {entry}\n"
+                    f"🛑 <b>SL:</b> {sl}\n"
+                    f"🎯 <b>TP1 (1.5R):</b> {tp1}\n"
+                    f"🚀 <b>TP2 (3.0R):</b> {tp2}\n"
+                    f"⏳ <b>Waited:</b> {setup['bars_waited']} candles"
+                )
+                return msg, None
+
+    elif direction == "SELL":
+        if close_val > z_high:
+            if notify_cancel:
+                send_telegram_signal(
+                    f"⚠️ <b>SETUP INVALIDATED: SELL {symbol}</b> ({timeframe})\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"🧱 <b>BOS Level:</b> {setup['bos_level']}\n"
+                    f"🎯 <b>Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
+                    f"📈 <b>Close Price:</b> {round(close_val, 2)} (broke above {round(z_high, 2)})\n"
+                    f"🗑 <b>Status:</b> Cancelled automatically."
+                )
+            return None, None
+
+        if (high_val >= z_low) and (close_val <= z_high):
+            entry = round(close_val, 2)
+            sl = round(z_high, 2)
+            risk = sl - entry
+            if risk > 0:
+                tp1 = round(entry - (1.5 * risk), 2)
+                tp2 = round(entry - (3.0 * risk), 2)
+                setup["triggered"] = True
+                msg = (
+                    f"🔴 <b>RETEST CONFIRMED: SELL {symbol}</b> ({timeframe})\n"
+                    f"━━━━━━━━━━━━━━━\n"
+                    f"🧱 <b>BOS Level:</b> {setup['bos_level']}\n"
+                    f"🎯 <b>Retest Zone ({setup['zone_type']}):</b> {round(z_low, 2)} - {round(z_high, 2)}\n"
+                    f"📍 <b>Entry:</b> {entry}\n"
+                    f"🛑 <b>SL:</b> {sl}\n"
+                    f"🎯 <b>TP1 (1.5R):</b> {tp1}\n"
+                    f"🚀 <b>TP2 (3.0R):</b> {tp2}\n"
+                    f"⏳ <b>Waited:</b> {setup['bars_waited']} candles"
+                )
+                return msg, None
+
+    return None, setup
+
+
+def main():
+    start_ts = time.time()
+    pending_setups = {sym: None for sym in SYMBOLS}
+    print(f"Starting SMC Signal Bot for {SYMBOLS} ({TIMEFRAME})...")
+
+    while (time.time() - start_ts) < MAX_RUNTIME_SECONDS:
+        for sym in SYMBOLS:
+            try:
+                df = fetch_klines(sym, interval=TIMEFRAME, limit=100)
+                setup = pending_setups.get(sym)
+
+                if setup is None:
+                    new_setup = create_pending_setup(df)
+                    if new_setup:
+                        pending_setups[sym] = new_setup
+                        print(f"[{sym}] New pending setup: {new_setup['direction']} ({new_setup['zone_type']})")
+                else:
+                    sig_msg, updated_setup = check_retest_and_signal(sym, TIMEFRAME, df, setup)
+                    pending_setups[sym] = updated_setup
+                    if sig_msg:
+                        send_telegram_signal(sig_msg)
+                        print(f"[{sym}] Signal sent to Telegram!")
+            except Exception as e:
+                print(f"[{sym}] Loop error: {e}")
+
+        time.sleep(60)
+
+    print("Reached MAX_RUNTIME_SECONDS cleanly. Exiting for next scheduled run.")
+
+
+if __name__ == "__main__":
+    main()
