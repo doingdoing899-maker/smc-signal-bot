@@ -25,6 +25,10 @@ TIMEFRAMES = [
 MAX_RUNTIME_SECONDS = int(os.environ.get("MAX_RUNTIME_SECONDS", "900"))
 POLL_INTERVAL_SECONDS = int(os.environ.get("POLL_INTERVAL_SECONDS", "30"))
 
+SWING_LOOKBACK = int(os.environ.get("SWING_LOOKBACK", "2"))
+MAX_WAIT_BARS = int(os.environ.get("MAX_WAIT_BARS", "30"))
+ALLOW_WICK_RETEST = os.environ.get("ALLOW_WICK_RETEST", "true").strip().lower() == "true"
+
 
 def build_http_session() -> requests.Session:
     session = requests.Session()
@@ -114,7 +118,7 @@ def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100) -> pd.Data
             )
             resp.raise_for_status()
             rows = resp.json()
-            if not isinstance(rows, list) or len(rows) < 25:
+            if not isinstance(rows, list) or len(rows) < 20:
                 raise ValueError(f"Unexpected klines payload from {base_url}")
             df = pd.DataFrame(
                 rows,
@@ -132,7 +136,7 @@ def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100) -> pd.Data
     raise last_err
 
 
-def find_swing_levels(df: pd.DataFrame, lookback: int = 3):
+def find_swing_levels(df: pd.DataFrame, lookback: int = 2):
     swing_highs = []
     swing_lows = []
 
@@ -164,7 +168,7 @@ def find_fvg_zone(df: pd.DataFrame, idx: int, direction: str):
 
 
 def find_order_block_zone(df: pd.DataFrame, break_idx: int, direction: str):
-    start_scan = max(0, break_idx - 8)
+    start_scan = max(0, break_idx - 10)
     if direction == "BUY":
         for j in range(break_idx - 1, start_scan - 1, -1):
             if float(df["close"].iloc[j]) < float(df["open"].iloc[j]):
@@ -176,7 +180,7 @@ def find_order_block_zone(df: pd.DataFrame, break_idx: int, direction: str):
     return None
 
 
-def build_retest_zone(df: pd.DataFrame, break_idx: int, direction: str):
+def build_retest_zone(df: pd.DataFrame, break_idx: int, direction: str, bos_level: float):
     ob = find_order_block_zone(df, break_idx, direction)
     fvg = find_fvg_zone(df, break_idx, direction) or find_fvg_zone(df, break_idx - 1, direction)
 
@@ -186,15 +190,22 @@ def build_retest_zone(df: pd.DataFrame, break_idx: int, direction: str):
         return ob[0], ob[1], "Order Block (OB)"
     if fvg:
         return fvg[0], fvg[1], "Fair Value Gap (FVG)"
-    return None
+
+    # Fallback zone around BOS level so active breakouts still get tracked
+    c_low = float(df["low"].iloc[break_idx])
+    c_high = float(df["high"].iloc[break_idx])
+    span = max(abs(c_high - c_low) * 0.35, abs(bos_level) * 0.0005, 1e-6)
+    if direction == "BUY":
+        return bos_level - span, bos_level + span * 0.4, "BOS Retest Zone"
+    return bos_level - span * 0.4, bos_level + span, "BOS Retest Zone"
 
 
 def create_pending_setup(df: pd.DataFrame):
-    if len(df) < 25:
+    if len(df) < 15:
         return None
 
     df = df.copy().reset_index(drop=True)
-    swing_highs, swing_lows = find_swing_levels(df, lookback=3)
+    swing_highs, swing_lows = find_swing_levels(df, lookback=SWING_LOOKBACK)
     if not swing_highs or not swing_lows:
         return None
 
@@ -207,7 +218,7 @@ def create_pending_setup(df: pd.DataFrame):
     nearest_support = swing_lows[-1][1]
 
     if prev_close <= nearest_resistance and last_close > nearest_resistance:
-        zone_info = build_retest_zone(df, last_idx, "BUY")
+        zone_info = build_retest_zone(df, last_idx, "BUY", nearest_resistance)
         if zone_info:
             z_low, z_high, zone_type = zone_info
             return {
@@ -221,7 +232,7 @@ def create_pending_setup(df: pd.DataFrame):
             }
 
     if prev_close >= nearest_support and last_close < nearest_support:
-        zone_info = build_retest_zone(df, last_idx, "SELL")
+        zone_info = build_retest_zone(df, last_idx, "SELL", nearest_support)
         if zone_info:
             z_low, z_high, zone_type = zone_info
             return {
@@ -242,8 +253,8 @@ def check_retest_and_signal(
     timeframe: str,
     df: pd.DataFrame,
     setup: dict,
-    max_wait_bars: int = 20,
-    notify_cancel: bool = True,
+    max_wait_bars: int = MAX_WAIT_BARS,
+    notify_cancel: bool = False,
 ):
     if not setup or setup.get("triggered"):
         return None, setup
@@ -281,26 +292,31 @@ def check_retest_and_signal(
                 )
             return None, None
 
-        if (low_val <= z_high) and (close_val >= z_low):
+        retest_ok = (low_val <= z_high and close_val >= z_low) if ALLOW_WICK_RETEST else (
+            z_low <= close_val <= z_high
+        )
+        if retest_ok:
             entry = format_price(symbol, close_val)
-            sl = format_price(symbol, z_low)
+            sl = format_price(symbol, min(z_low, low_val))
             risk = entry - sl
-            if risk > 0:
-                tp1 = format_price(symbol, entry + (1.5 * risk))
-                tp2 = format_price(symbol, entry + (3.0 * risk))
-                setup["triggered"] = True
-                msg = (
-                    f"🟡 <b>RETEST CONFIRMED: BUY {symbol}</b> ({timeframe})\n"
-                    f"━━━━━━━━━━━━━━━\n"
-                    f"🧱 <b>BOS Level:</b> {format_price(symbol, setup['bos_level'])}\n"
-                    f"🎯 <b>Retest Zone ({setup['zone_type']}):</b> {format_price(symbol, z_low)} - {format_price(symbol, z_high)}\n"
-                    f"📍 <b>Entry:</b> {entry}\n"
-                    f"🛑 <b>SL:</b> {sl}\n"
-                    f"🎯 <b>TP1 (1.5R):</b> {tp1}\n"
-                    f"🚀 <b>TP2 (3.0R):</b> {tp2}\n"
-                    f"⏳ <b>Waited:</b> {setup['bars_waited']} candles"
-                )
-                return msg, None
+            if risk <= 0:
+                sl = format_price(symbol, entry * 0.997 if "BTC" in symbol else entry - 1.5)
+                risk = max(entry - sl, 0.01)
+            tp1 = format_price(symbol, entry + (1.5 * risk))
+            tp2 = format_price(symbol, entry + (3.0 * risk))
+            setup["triggered"] = True
+            msg = (
+                f"🟡 <b>RETEST CONFIRMED: BUY {symbol}</b> ({timeframe})\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"🧱 <b>BOS Level:</b> {format_price(symbol, setup['bos_level'])}\n"
+                f"🎯 <b>Retest Zone ({setup['zone_type']}):</b> {format_price(symbol, z_low)} - {format_price(symbol, z_high)}\n"
+                f"📍 <b>Entry:</b> {entry}\n"
+                f"🛑 <b>SL:</b> {sl}\n"
+                f"🎯 <b>TP1 (1.5R):</b> {tp1}\n"
+                f"🚀 <b>TP2 (3.0R):</b> {tp2}\n"
+                f"⏳ <b>Waited:</b> {setup['bars_waited']} candles"
+            )
+            return msg, None
 
     elif direction == "SELL":
         if close_val > z_high:
@@ -315,26 +331,31 @@ def check_retest_and_signal(
                 )
             return None, None
 
-        if (high_val >= z_low) and (close_val <= z_high):
+        retest_ok = (high_val >= z_low and close_val <= z_high) if ALLOW_WICK_RETEST else (
+            z_low <= close_val <= z_high
+        )
+        if retest_ok:
             entry = format_price(symbol, close_val)
-            sl = format_price(symbol, z_high)
+            sl = format_price(symbol, max(z_high, high_val))
             risk = sl - entry
-            if risk > 0:
-                tp1 = format_price(symbol, entry - (1.5 * risk))
-                tp2 = format_price(symbol, entry - (3.0 * risk))
-                setup["triggered"] = True
-                msg = (
-                    f"🔴 <b>RETEST CONFIRMED: SELL {symbol}</b> ({timeframe})\n"
-                    f"━━━━━━━━━━━━━━━\n"
-                    f"🧱 <b>BOS Level:</b> {format_price(symbol, setup['bos_level'])}\n"
-                    f"🎯 <b>Retest Zone ({setup['zone_type']}):</b> {format_price(symbol, z_low)} - {format_price(symbol, z_high)}\n"
-                    f"📍 <b>Entry:</b> {entry}\n"
-                    f"🛑 <b>SL:</b> {sl}\n"
-                    f"🎯 <b>TP1 (1.5R):</b> {tp1}\n"
-                    f"🚀 <b>TP2 (3.0R):</b> {tp2}\n"
-                    f"⏳ <b>Waited:</b> {setup['bars_waited']} candles"
-                )
-                return msg, None
+            if risk <= 0:
+                sl = format_price(symbol, entry * 1.003 if "BTC" in symbol else entry + 1.5)
+                risk = max(sl - entry, 0.01)
+            tp1 = format_price(symbol, entry - (1.5 * risk))
+            tp2 = format_price(symbol, entry - (3.0 * risk))
+            setup["triggered"] = True
+            msg = (
+                f"🔴 <b>RETEST CONFIRMED: SELL {symbol}</b> ({timeframe})\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"🧱 <b>BOS Level:</b> {format_price(symbol, setup['bos_level'])}\n"
+                f"🎯 <b>Retest Zone ({setup['zone_type']}):</b> {format_price(symbol, z_low)} - {format_price(symbol, z_high)}\n"
+                f"📍 <b>Entry:</b> {entry}\n"
+                f"🛑 <b>SL:</b> {sl}\n"
+                f"🎯 <b>TP1 (1.5R):</b> {tp1}\n"
+                f"🚀 <b>TP2 (3.0R):</b> {tp2}\n"
+                f"⏳ <b>Waited:</b> {setup['bars_waited']} candles"
+            )
+            return msg, None
 
     return None, setup
 
@@ -343,7 +364,11 @@ def main():
     start_ts = time.time()
     pending_setups = {(sym, tf): None for sym in SYMBOLS for tf in TIMEFRAMES}
     last_sent_sig = set()
-    print(f"Starting Smooth SMC Signal Bot for {SYMBOLS} on {TIMEFRAMES} (poll={POLL_INTERVAL_SECONDS}s)...", flush=True)
+    print(
+        f"Starting High-Frequency SMC Bot for {SYMBOLS} on {TIMEFRAMES} "
+        f"(poll={POLL_INTERVAL_SECONDS}s, lookback={SWING_LOOKBACK})...",
+        flush=True,
+    )
 
     if SEND_TEST_ON_START:
         test_msg = (
@@ -368,7 +393,10 @@ def main():
                         new_setup = create_pending_setup(df)
                         if new_setup:
                             pending_setups[key] = new_setup
-                            print(f"[{sym} {tf}] New pending setup: {new_setup['direction']} ({new_setup['zone_type']})", flush=True)
+                            print(
+                                f"[{sym} {tf}] New pending setup: {new_setup['direction']} ({new_setup['zone_type']})",
+                                flush=True,
+                            )
                     else:
                         sig_msg, updated_setup = check_retest_and_signal(sym, tf, df, setup)
                         pending_setups[key] = updated_setup
