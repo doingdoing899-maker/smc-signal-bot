@@ -104,9 +104,9 @@ def fetch_klines(symbol: str, interval: str = "5m", limit: int = 100):
 
     binance_symbol = BINANCE_GOLD_PAIR if sym == "XAUUSD" else sym
     endpoints = [
+        ("api.binance.com", "https://api.binance.com/api/v3/klines"),
         ("data-api.binance.vision", "https://data-api.binance.vision/api/v3/klines"),
         ("api.binance.us", "https://api.binance.us/api/v3/klines"),
-        ("api.binance.com", "https://api.binance.com/api/v3/klines"),
     ]
     last_err = None
     for host_label, base_url in endpoints:
