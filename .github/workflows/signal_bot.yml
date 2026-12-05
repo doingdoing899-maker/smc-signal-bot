@@ -3,7 +3,6 @@ name: SMC Breakout & Retest Signal Bot (Gold XAUUSD)
 on:
   workflow_dispatch:
   schedule:
-    # រត់រៀងរាល់ 6 ម៉ោងម្តង (UTC) ដើម្បីសន្សំ Minutes
     - cron: "0 */6 * * *"
 
 jobs:
@@ -29,6 +28,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
-          TIMEFRAME: "1h"
+          TIMEFRAMES: "5m,15m,30m"
           MAX_RUNTIME_SECONDS: "900"
         run: python bot.py
