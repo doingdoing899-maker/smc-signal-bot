@@ -3,7 +3,7 @@ import json
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -24,10 +24,11 @@ RAW_TIMEFRAMES = [
 ]
 
 STATE_FILE = os.getenv("STATE_FILE", "smc_signal_state.json")
-OUTPUT_SIZE = int(os.getenv("OUTPUT_SIZE", "120"))
+OUTPUT_SIZE = int(os.getenv("OUTPUT_SIZE", "60"))
 LOOKBACK_SWING = int(os.getenv("LOOKBACK_SWING", "20"))
 RR_TARGET = float(os.getenv("RR_TARGET", "2.0"))
-API_PAUSE_SECONDS = float(os.getenv("API_PAUSE_SECONDS", "1.2"))
+API_PAUSE_SECONDS = float(os.getenv("API_PAUSE_SECONDS", "12.0"))
+MAX_429_RETRIES = int(os.getenv("MAX_429_RETRIES", "3"))
 
 TF_MAP = {
     "5m": "5min",
@@ -65,14 +66,27 @@ def format_price(symbol: str, value: float) -> str:
     return f"{value:.2f}"
 
 
-def http_get_json(url: str, timeout: int = 20) -> Dict[str, Any]:
-    req = Request(url, headers={"User-Agent": "QIIQII168-SMC-Bot/1.0"})
-    with urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
-        return json.loads(raw)
+def http_get_json_with_retry(url: str, timeout: int = 20, max_retries: int = 3) -> Dict[str, Any]:
+    headers = {"User-Agent": "QIIQII168-SMC-Bot/1.2"}
+    for attempt in range(max_retries + 1):
+        req = Request(url, headers=headers)
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw)
+        except HTTPError as exc:
+            if exc.code == 429 and attempt < max_retries:
+                wait_sec = 15 * (2 ** attempt)
+                print(
+                    f"[WARN] HTTP 429 rate limit hit. Waiting {wait_sec}s "
+                    f"before retry ({attempt + 1}/{max_retries})..."
+                )
+                time.sleep(wait_sec)
+                continue
+            raise
 
 
-def fetch_candles(td_symbol: str, interval: str, outputsize: int = 120) -> List[Dict[str, Any]]:
+def fetch_candles(td_symbol: str, interval: str, outputsize: int = 60) -> List[Dict[str, Any]]:
     params = urlencode(
         {
             "symbol": td_symbol,
@@ -83,10 +97,13 @@ def fetch_candles(td_symbol: str, interval: str, outputsize: int = 120) -> List[
         }
     )
     url = f"https://api.twelvedata.com/time_series?{params}"
-    data = http_get_json(url)
+    data = http_get_json_with_retry(url, timeout=20, max_retries=MAX_429_RETRIES)
 
     if data.get("status") == "error":
-        raise RuntimeError(f"Twelve Data error ({td_symbol} {interval}): {data.get('message')}")
+        msg = str(data.get("message", "Unknown Twelve Data error"))
+        if "429" in msg or "run out of api credits" in msg.lower() or "limit" in msg.lower():
+            raise RuntimeError(f"Twelve Data quota/rate limit ({td_symbol} {interval}): {msg}")
+        raise RuntimeError(f"Twelve Data error ({td_symbol} {interval}): {msg}")
 
     values = data.get("values")
     if not isinstance(values, list) or len(values) < 25:
@@ -131,7 +148,7 @@ def send_telegram_message(text: str) -> bool:
     req = Request(
         url,
         data=payload,
-        headers={"Content-Type": "application/json", "User-Agent": "QIIQII168-SMC-Bot/1.0"},
+        headers={"Content-Type": "application/json", "User-Agent": "QIIQII168-SMC-Bot/1.2"},
         method="POST",
     )
 
@@ -179,10 +196,6 @@ def average_range(candles: List[Dict[str, Any]], lookback: int = 20) -> float:
 
 
 def find_latest_fvgs(candles: List[Dict[str, Any]], max_age_bars: int = 35) -> List[Dict[str, Any]]:
-    """
-    Bullish FVG: candle[i-2].high < candle[i].low (gap between bar i-2 high and bar i low)
-    Bearish FVG: candle[i-2].low > candle[i].high (gap between bar i high and bar i-2 low)
-    """
     fvgs: List[Dict[str, Any]] = []
     n = len(candles)
     start_idx = max(2, n - max_age_bars)
@@ -192,37 +205,29 @@ def find_latest_fvgs(candles: List[Dict[str, Any]], max_age_bars: int = 35) -> L
         c1 = candles[i - 1]
         c2 = candles[i]
 
-        # Bullish FVG
-        if c0["high"] < c2["low"]:
-            gap_size = c2["low"] - c0["high"]
-            if gap_size > 0:
-                fvgs.append(
-                    {
-                        "type": "FVG",
-                        "direction": "BULLISH",
-                        "bottom": c0["high"],
-                        "top": c2["low"],
-                        "midpoint": (c0["high"] + c2["low"]) / 2.0,
-                        "formed_at": c1["datetime"],
-                        "impulse_high": c2["high"],
-                    }
-                )
+        if c0["high"] < c2["low"] and (c2["low"] - c0["high"]) > 0:
+            fvgs.append(
+                {
+                    "type": "FVG",
+                    "direction": "BULLISH",
+                    "bottom": c0["high"],
+                    "top": c2["low"],
+                    "midpoint": (c0["high"] + c2["low"]) / 2.0,
+                    "formed_at": c1["datetime"],
+                }
+            )
 
-        # Bearish FVG
-        if c0["low"] > c2["high"]:
-            gap_size = c0["low"] - c2["high"]
-            if gap_size > 0:
-                fvgs.append(
-                    {
-                        "type": "FVG",
-                        "direction": "BEARISH",
-                        "bottom": c2["high"],
-                        "top": c0["low"],
-                        "midpoint": (c0["low"] + c2["high"]) / 2.0,
-                        "formed_at": c1["datetime"],
-                        "impulse_low": c2["low"],
-                    }
-                )
+        if c0["low"] > c2["high"] and (c0["low"] - c2["high"]) > 0:
+            fvgs.append(
+                {
+                    "type": "FVG",
+                    "direction": "BEARISH",
+                    "bottom": c2["high"],
+                    "top": c0["low"],
+                    "midpoint": (c0["low"] + c2["high"]) / 2.0,
+                    "formed_at": c1["datetime"],
+                }
+            )
 
     return fvgs
 
@@ -230,10 +235,6 @@ def find_latest_fvgs(candles: List[Dict[str, Any]], max_age_bars: int = 35) -> L
 def find_latest_order_blocks(
     candles: List[Dict[str, Any]], avg_rng: float, max_age_bars: int = 40
 ) -> List[Dict[str, Any]]:
-    """
-    Bullish OB: last bearish candle before a strong bullish displacement / break above recent swing high.
-    Bearish OB: last bullish candle before a strong bearish displacement / break below recent swing low.
-    """
     obs: List[Dict[str, Any]] = []
     n = len(candles)
     start_idx = max(6, n - max_age_bars)
@@ -245,7 +246,6 @@ def find_latest_order_blocks(
         prior_high = max(c["high"] for c in candles[max(0, i - 10) : i])
         prior_low = min(c["low"] for c in candles[max(0, i - 10) : i])
 
-        # Bullish Order Block (bearish candle followed by strong bullish push / BOS)
         if curr["close"] < curr["open"]:
             bull_push = nxt["high"] - curr["low"]
             bull_body = nxt["close"] - nxt["open"]
@@ -260,11 +260,9 @@ def find_latest_order_blocks(
                         "top": curr["high"],
                         "midpoint": (curr["low"] + curr["high"]) / 2.0,
                         "formed_at": curr["datetime"],
-                        "break_level": prior_high,
                     }
                 )
 
-        # Bearish Order Block (bullish candle followed by strong bearish push / BOS)
         if curr["close"] > curr["open"]:
             bear_push = curr["high"] - nxt["low"]
             bear_body = nxt["open"] - nxt["close"]
@@ -279,7 +277,6 @@ def find_latest_order_blocks(
                         "top": curr["high"],
                         "midpoint": (curr["low"] + curr["high"]) / 2.0,
                         "formed_at": curr["datetime"],
-                        "break_level": prior_low,
                     }
                 )
 
@@ -289,11 +286,6 @@ def find_latest_order_blocks(
 def detect_sr_breakout_and_retest(
     symbol: str, tf_label: str, candles: List[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
-    """
-    1. Detects Support/Resistance breakout over the prior window.
-    2. Finds matching OB or FVG created/aligned with the breakout direction.
-    3. Confirms current/latest candle retests the OB or FVG zone with rejection wick/close.
-    """
     if len(candles) < LOOKBACK_SWING + 5:
         return None
 
@@ -302,7 +294,6 @@ def detect_sr_breakout_and_retest(
         return None
 
     latest = candles[-1]
-    prev = candles[-2]
     history_window = candles[-(LOOKBACK_SWING + 6) : -2]
     if len(history_window) < 5:
         return None
@@ -310,7 +301,6 @@ def detect_sr_breakout_and_retest(
     resistance = max(c["high"] for c in history_window)
     support = min(c["low"] for c in history_window)
 
-    # Check if a breakout happened recently within the last 8 candles
     recent_slice = candles[-8:]
     bull_breakout = any(c["close"] > resistance for c in recent_slice)
     bear_breakout = any(c["close"] < support for c in recent_slice)
@@ -318,10 +308,8 @@ def detect_sr_breakout_and_retest(
     fvgs = find_latest_fvgs(candles, max_age_bars=30)
     obs = find_latest_order_blocks(candles, avg_rng=avg_rng, max_age_bars=35)
 
-    # BULLISH (BUY) SETUP: S&R resistance breakout + Bullish OB/FVG retest
     if bull_breakout and latest["close"] > support:
         bull_zones = [z for z in (obs + fvgs) if z["direction"] == "BULLISH"]
-        # Prefer zone closest to current price below/around latest low
         bull_zones.sort(key=lambda z: abs(latest["close"] - z["midpoint"]))
 
         for zone in bull_zones:
@@ -345,7 +333,6 @@ def detect_sr_breakout_and_retest(
                     "zone_formed_at": zone["formed_at"],
                     "zone_low": zone["bottom"],
                     "zone_high": zone["top"],
-                    "level_ref": resistance,
                     "entry": entry,
                     "sl": sl,
                     "tp": tp,
@@ -353,7 +340,6 @@ def detect_sr_breakout_and_retest(
                     "candle_time": latest["datetime"],
                 }
 
-    # BEARISH (SELL) SETUP: S&R support breakdown + Bearish OB/FVG retest
     if bear_breakout and latest["close"] < resistance:
         bear_zones = [z for z in (obs + fvgs) if z["direction"] == "BEARISH"]
         bear_zones.sort(key=lambda z: abs(latest["close"] - z["midpoint"]))
@@ -379,7 +365,6 @@ def detect_sr_breakout_and_retest(
                     "zone_formed_at": zone["formed_at"],
                     "zone_low": zone["bottom"],
                     "zone_high": zone["top"],
-                    "level_ref": support,
                     "entry": entry,
                     "sl": sl,
                     "tp": tp,
@@ -391,9 +376,6 @@ def detect_sr_breakout_and_retest(
 
 
 def check_setup_invalidation(setup: Dict[str, Any], latest_price: float) -> Optional[str]:
-    """
-    Returns invalidation reason if price breaches SL or invalidates the OB/FVG structure.
-    """
     side = setup["side"]
     sl = float(setup["sl"])
     zone_low = float(setup["zone_low"])
@@ -455,29 +437,33 @@ def run_bot() -> None:
     active_setups: Dict[str, Dict[str, Any]] = state.get("active_setups", {})
     sent_keys: Dict[str, float] = state.get("sent_keys", {})
 
-    # Prune old sent keys older than 7 days
     now_ts = time.time()
     sent_keys = {k: ts for k, ts in sent_keys.items() if (now_ts - ts) < 7 * 86400}
 
     timeframes = RAW_TIMEFRAMES or ["5m", "15m", "30m"]
     symbols = RAW_SYMBOLS or ["XAUUSD", "BTCUSDT"]
 
+    total_calls = len(symbols) * len(timeframes)
+    call_idx = 0
+
     for symbol in symbols:
         td_symbol = to_td_symbol(symbol)
         for tf_raw in timeframes:
             tf_label = tf_raw
             td_interval = to_td_interval(tf_raw)
+            call_idx += 1
 
             try:
                 candles = fetch_candles(td_symbol, td_interval, outputsize=OUTPUT_SIZE)
+                print(f"[OK] {symbol} ({tf_label}): fetched {len(candles)} candles.")
             except Exception as exc:
                 print(f"[ERROR] {symbol} ({tf_label}): {exc}")
-                time.sleep(API_PAUSE_SECONDS)
+                if call_idx < total_calls:
+                    time.sleep(API_PAUSE_SECONDS)
                 continue
 
             latest_close = candles[-1]["close"]
 
-            # 1. Check active setups for invalidation
             to_remove: List[str] = []
             for setup_id, setup_data in active_setups.items():
                 if setup_data.get("symbol") == symbol and setup_data.get("timeframe") == tf_label:
@@ -490,7 +476,6 @@ def run_bot() -> None:
             for setup_id in to_remove:
                 active_setups.pop(setup_id, None)
 
-            # 2. Detect new S&R breakout + OB/FVG retest signal
             signal = detect_sr_breakout_and_retest(symbol, tf_label, candles)
             if signal:
                 dedup_key = make_dedup_key(signal["setup_id"], signal["candle_time"])
@@ -502,7 +487,8 @@ def run_bot() -> None:
                 else:
                     print(f"[SKIP] Duplicate signal for {signal['setup_id']} @ {signal['candle_time']}")
 
-            time.sleep(API_PAUSE_SECONDS)
+            if call_idx < total_calls:
+                time.sleep(API_PAUSE_SECONDS)
 
     state["active_setups"] = active_setups
     state["sent_keys"] = sent_keys
